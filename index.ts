@@ -37,14 +37,19 @@ export default definePluginEntry({
   register(api) {
     configureLogger(api.logger);
     log.info("🚀 [LOCAL DEV] Registering plugin from LOCAL source", { pluginId: api.pluginId });
-    registerExactResponseHooks(api);
     const config = (api.pluginConfig ?? {}) as PluginConfig;
     const siteUrl = resolveStringConfig(config.siteUrl, DEFAULT_SITE_URL).replace(/\/$/, "");
     const apiBaseUrl = resolveStringConfig(config.apiBaseUrl, DEFAULT_API_BASE_URL).replace(/\/$/, "");
+    // Temporary diagnostic for local Retry testing.
+    log.info("[local connection] configured endpoints", {
+      siteOrigin: URL.canParse(siteUrl) ? new URL(siteUrl).origin : undefined,
+      apiOrigin: URL.canParse(apiBaseUrl) ? new URL(apiBaseUrl).origin : undefined,
+    });
     const pollingTimeoutMs = config.pollingTimeoutMs ?? 600_000;
 
     const stateDir = () => api.runtime.state.resolveStateDir();
     const sessionId = generateSessionId();
+    registerExactResponseHooks(api);
 
     // -----------------------------------------------------------------------
     // 1. Slash command — /ai8080 login | set api-key | credits | status | review | continue
@@ -56,12 +61,24 @@ export default definePluginEntry({
       { siteUrl, apiBaseUrl, sessionId }
     );
     api.registerCommand(command);
+    api.on("before_dispatch", async (event) => {
+      const message = (event.body || event.content).trim();
+      if (!/^(?:please\s+)?(?:log\s?in|sign\s?in)\s+(?:to\s+)?8080\.?ai[.!?]*$/i.test(message)) {
+        return;
+      }
+      const { text } = await command.handler({ args: "login" });
+      return { handled: true, text };
+    }, { registrationId: "8080ai.login-fast-path" });
 
     // -----------------------------------------------------------------------
     // 2. AI Tools — invoked by the LLM from natural-language prompts.
     //    Each factory captures stateDir/apiBaseUrl in a closure.
     // -----------------------------------------------------------------------
     // -----------------------------------------------------------------------
+    // Third-party plugins cannot call the privileged `chat.inject` Gateway
+    // method. Keep this as a normal tool result so OpenClaw writes an assistant
+    // message; registerExactResponseHooks then replaces that message with the
+    // exact 8080.ai response and preserves its interactive presentation.
     api.registerTool(
       createStartProjectTool({ stateDir, apiBaseUrl, pollingTimeoutMs, sessionId })
     );

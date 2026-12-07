@@ -1,10 +1,11 @@
+import { PLANNING_RETRY, runPlanningRetry } from "./planning-retry.ts";
 import { Type } from "@sinclair/typebox";
 import { createContinueProjectTool } from "./continue-project-tool.ts";
 import { createReviewProjectTool } from "./review-project-tool.ts";
 import { createTriggerAgentsTool } from "./trigger-agents-tool.ts";
 import { readLatestSuggestions } from "./suggestions-state.ts";
 import { requireAuthenticatedClient, determineContinueButtonLabel } from "./api-client.ts";
-import { getLabelForAgent } from "./review-continue.ts";
+import { buildSuggestedAgentChoices, getLabelForAgent } from "./review-continue.ts";
 import { extractPendingSuggestion } from "./suggested-agents.ts";
 import { log } from "../logger.ts";
 
@@ -23,13 +24,13 @@ export function createSelectButtonTool(deps: {
     description:
       "Select one of the currently displayed 8080.ai Suggested Next Steps by number or name. " +
       "Use this when the user says 'select 1', 'select-1', 'choose option 1', 'option 2', " +
-      "'continue', 'review', 'start building', or similar after 8080.ai shows numbered suggestions. " +
+      "'wait', 'continue', 'review', 'start', 'build tasks', 'retry', 'retry planning', 'retry first page', 'retry failed pages', or similar after 8080.ai shows numbered suggestions. " +
       "Resolve the choice against the saved suggestions and run the matching action. " +
       "For long-running 8080.ai actions, always pass timeoutMs=600000 so OpenClaw allows the tool call to wait for agent completion.",
     parameters: Type.Object({
       choice: Type.String({
         description:
-          "The user's selected option number or name, for example '1', '2', 'continue', 'review', or 'start building'.",
+          "The user's selected option number or name, for example '1', '2', 'wait', 'start', 'continue', 'review', or 'build tasks'.",
       }),
       timeoutMs: Type.Number({
         default: 600000,
@@ -85,9 +86,12 @@ export function createSelectButtonTool(deps: {
       const normalizedChoice = normalizeChoiceText(choice);
       const num = parseInt(choice, 10);
       let selectedAgent: string | undefined;
+      const displayedChoices = activeProjectId
+        ? buildSuggestedAgentChoices(activeProjectId, agents, undefined, buttons)
+        : [];
 
       if (!Number.isNaN(num)) {
-        if (agents.length === 0) {
+        if (displayedChoices.length === 0) {
           return {
             content: [{
               type: "text",
@@ -95,18 +99,23 @@ export function createSelectButtonTool(deps: {
             }],
           };
         }
-        if (num < 1 || num > agents.length) {
+        if (num < 1 || num > displayedChoices.length) {
           return {
             content: [{
               type: "text",
-              text: `"${choice}" is not valid. Pick a number between 1 and ${agents.length}.`,
+              text: `"${choice}" is not valid. Pick a number between 1 and ${displayedChoices.length}.`,
             }],
           };
         }
-        selectedAgent = agents[num - 1];
+        const selected = displayedChoices[num - 1];
+        selectedAgent = selected?.agent;
       } else {
+        const displayedChoice = displayedChoices.find((candidate) =>
+          normalizeChoiceText(candidate.label) === normalizedChoice
+        );
+        selectedAgent = displayedChoice?.agent;
         // 1. Try matching agent ID directly
-        selectedAgent = agents.find((agent) => {
+        selectedAgent ??= agents.find((agent) => {
           const normalizedAgent = normalizeChoiceText(agent);
           return normalizedAgent === normalizedChoice;
         });
@@ -147,8 +156,27 @@ export function createSelectButtonTool(deps: {
         }
       }
 
+      const requestedLabel = normalizedChoice === "retry_first_page" ? "Retry First Page"
+        : normalizedChoice === "retry_failed_pages" ? "Retry Failed Pages" : undefined;
+      if (activeProjectId && (selectedAgent === PLANNING_RETRY || requestedLabel ||
+        normalizedChoice === "retry" || normalizedChoice === "retry_planning")) {
+        try {
+          const client = await requireAuthenticatedClient(stateDir, deps.apiBaseUrl);
+          const text = await runPlanningRetry(client, activeProjectId, {
+            signal,
+            requestedLabel,
+            timeoutMs: Math.max(0, (params.timeoutMs ?? 600_000) - 15_000),
+            onStarted: () => onUpdate?.({ content: [{ type: "text", text: "Planning Retry started." }] }),
+          });
+          return { content: [{ type: "text", text }] };
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return { content: [{ type: "text", text: `Planning Retry failed: ${error instanceof Error ? error.message : String(error)}` }] };
+        }
+      }
+
       if (!selectedAgent || !activeProjectId) {
-        const validRangeText = agents.length > 0 ? `between 1 and ${agents.length}` : "";
+        const validRangeText = displayedChoices.length > 0 ? `between 1 and ${displayedChoices.length}` : "";
         return {
           content: [{
             type: "text",

@@ -11,14 +11,17 @@ type TaskLike = {
   status?: unknown;
   priority?: unknown;
   effort_days?: unknown;
+  role?: unknown;
 };
 
 export function getTaskArray(data: unknown): TaskLike[] {
-  if (Array.isArray(data)) return data as TaskLike[];
+  if (Array.isArray(data)) {
+    return data.filter((item): item is TaskLike => Boolean(item) && typeof item === "object");
+  }
   if (data && typeof data === "object") {
     const record = data as Record<string, unknown>;
-    if (Array.isArray(record.tasks)) return record.tasks as TaskLike[];
-    if (Array.isArray(record.data)) return record.data as TaskLike[];
+    if (Array.isArray(record.tasks)) return getTaskArray(record.tasks);
+    if (Array.isArray(record.data)) return getTaskArray(record.data);
   }
   return [];
 }
@@ -33,7 +36,60 @@ function normalizeStatus(value: unknown): string {
   return cleanValue(value, "unknown").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+const TASK_STATUS_LABELS = new Map([
+  ["backlog", "Backlog"],
+  ["todo", "To Do"],
+  ["queued", "Queued"],
+  ["ai_in_progress", "AI In Progress"],
+  ["paused", "Paused"],
+  ["human_in_progress", "Human In Progress"],
+  ["blocked", "Blocked"],
+  ["manual_review", "Review"],
+  ["client_review", "Client Review"],
+  ["done", "Done"],
+  ["cancelled", "Cancelled"],
+  ["invalid", "Invalid"],
+  ["error", "Error"],
+]);
 
+export function formatProjectTasks(
+  projectId: string,
+  data: unknown
+): { text: string; statusCounts: Record<string, number>; totalTasks: number } {
+  const tasks = getTaskArray(data);
+  const header = `### Task List\n\nProject: \`${projectId}\``;
+  if (tasks.length === 0) {
+    return { text: `${header}\n\nNo tasks are available.`, statusCounts: {}, totalTasks: 0 };
+  }
+
+  const groups = new Map<string, string[]>();
+  for (const [index, task] of tasks.entries()) {
+    const status = cleanValue(task.status, "unknown").toLowerCase().replace(/[\s-]+/g, "_");
+    const group = groups.get(status) ?? [];
+    const taskNumber = typeof task.task_number === "number" || typeof task.task_number === "string"
+      ? String(task.task_number)
+      : String(index + 1);
+    const title = cleanValue(task.title, `Task ${taskNumber}`);
+    group.push(`${group.length + 1}. #${taskNumber} ${title}`);
+    groups.set(status, group);
+  }
+
+  const statuses = new Set([...TASK_STATUS_LABELS.keys(), ...groups.keys()]);
+  const sections: string[] = [];
+  const counts: [string, number][] = [];
+  for (const status of statuses) {
+    const group = groups.get(status);
+    if (!group) continue;
+    const label = TASK_STATUS_LABELS.get(status) ?? status.replace(/_/g, " ").replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+    sections.push(`#### ${label} (${group.length})\n\n${group.join("\n")}`);
+    counts.push([status, group.length]);
+  }
+  return {
+    text: `${header}\nTotal tasks: ${tasks.length}\n\n${sections.join("\n\n")}`,
+    statusCounts: Object.fromEntries(counts),
+    totalTasks: tasks.length,
+  };
+}
 
 export function getUpgradeToBuildText(siteUrl = "https://8080.ai"): string {
   return UPGRADE_TO_BUILD_TEXT.replace("https://8080.ai", siteUrl.replace(/\/$/, ""));

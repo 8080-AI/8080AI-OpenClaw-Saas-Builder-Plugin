@@ -390,6 +390,7 @@ test("getLabelForAgent", (t) => {
 import fs from "node:fs";
 import path from "node:path";
 import { createSelectButtonTool } from "./select-button-tool.ts";
+import { create8080Command } from "./command.ts";
 import { writeLatestSuggestions } from "./suggestions-state.ts";
 import { writeApiKey } from "./api-key.ts";
 
@@ -414,6 +415,59 @@ test("integration tests", async (t) => {
   t.after(() => {
     globalThis.fetch = originalFetch;
     fs.rmSync(testStateDir, { recursive: true, force: true });
+  });
+
+  const scheduledWaitSuggestions = {
+    projectId: "test-proj",
+    agents: ["plan_all"],
+    messageId: "offer",
+    buttons: [{
+      key: "start",
+      kind: "auto_run",
+      label: "Wait",
+      action: "wait_auto_run",
+      payload: {
+        entry_id: "offer",
+        button_key: "start",
+        label: "Start",
+        status: "scheduled",
+        fire_at: "2099-01-01T00:00:30+00:00",
+        server_now: "2099-01-01T00:00:00+00:00",
+      },
+    }],
+  };
+
+  async function assertWaitDoesNotCancel(run: () => Promise<unknown>) {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = async (input, init) => {
+      requests.push({ url: String(input), init });
+      return Response.json({ status: "cancelled" });
+    };
+
+    await writeLatestSuggestions(testStateDir, "test-session", scheduledWaitSuggestions);
+    await run();
+
+    assert.ok(requests.every(({ url }) => !url.endsWith("/auto-runs/offer/wait")));
+  }
+
+  await t.test("natural-language Wait does not cancel the scheduled action", async () => {
+    const tool = createSelectButtonTool({
+      stateDir: () => testStateDir,
+      siteUrl: "http://localhost",
+      apiBaseUrl: "http://localhost",
+      sessionId: "test-session",
+    });
+
+    await assertWaitDoesNotCancel(() => tool.execute("id-wait", { choice: "wait" }, undefined, () => {}));
+  });
+
+  await t.test("the former Wait button number does not cancel the scheduled action", async () => {
+    const command = create8080Command(
+      { runtime: { state: { resolveStateDir: () => testStateDir } } },
+      { siteUrl: "http://localhost", apiBaseUrl: "http://localhost", sessionId: "test-session" }
+    );
+
+    await assertWaitDoesNotCancel(() => command.handler({ args: "select-button 2" }));
   });
 
   await t.test("should resolve choice and execute continue tool successfully", async () => {

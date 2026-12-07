@@ -1,3 +1,5 @@
+import { getScheduledActionResult } from "./scheduled-action-result.ts";
+import { hasStartAction, holdStartForSelection, manualStartText } from "./manual-start.ts";
 import { Type } from "@sinclair/typebox";
 import { requireAuthenticatedClient, AuthError, filterStartBuildingAgents, isPauseForReviewText, isReviewArchitectureStartBuildingChatMessage, checkGenerateFirstPageCondition, determineContinueButtonLabel } from "./api-client.ts";
 import {
@@ -9,11 +11,12 @@ import {
 import { groupAgents, hasGeneratedData } from "./command.ts";
 import { readActiveModel } from "./model-state.ts";
 import { extractPendingSuggestion } from "./suggested-agents.ts";
-import { formatStartBuildingTasks } from "./task-summary.ts";
+import { formatProjectTasks, formatStartBuildingTasks } from "./task-summary.ts";
 import { getInsufficientCreditsMessageFromError, precheckStartBuildingCredits } from "./start-building-credits.ts";
 import { getDesignPreviewText } from "./design-preview.ts";
-import { silentToolResult } from "./exact-response.ts";
+import { exactToolResult, silentToolResult } from "./exact-response.ts";
 import { log } from "../logger.ts";
+import { buildTasksUnavailableMessage, getBuildTasksReadiness } from "./build-readiness.ts";
 
 // AgentToolResult shape required by the OpenClaw SDK's onUpdate callback.
 type ToolContent = { type: "text"; text: string };
@@ -82,6 +85,7 @@ export function createSendMessageTool(deps: {
       _signal: AbortSignal | undefined,
       onUpdate: OnUpdate | undefined
     ): Promise<ToolResult> {
+      const deadline = Date.now() + (params.timeoutMs ?? 600_000);
       const stateDir = deps.stateDir();
       const { siteUrl, apiBaseUrl, sessionId } = deps;
       log.info("send_message received", {
@@ -93,7 +97,7 @@ export function createSendMessageTool(deps: {
       const trimmedContent = params.content.trim().toLowerCase();
       const isRunPlanAll = trimmedContent === "start" || /run\s+plan\s+all/i.test(trimmedContent);
       const numericSelection = trimmedContent.match(/^(?:select\s+)?(\d+)$/);
-      const isStartBuildingSelection = /^(?:start[\s_-]*building|start[\s_-]*build)$/i.test(trimmedContent);
+      const isStartBuildingSelection = /^(?:start[\s_-]*building|start[\s_-]*build|build[\s_-]*tasks?)$/i.test(trimmedContent);
 
       if (isRunPlanAll || numericSelection || isStartBuildingSelection) {
         try {
@@ -123,7 +127,7 @@ export function createSendMessageTool(deps: {
                 action = "resume";
               } else if (selected === "review") {
                 action = "review";
-              } else if (selected === "start_building") {
+              } else if (selected === "start_building" || selected === "start_build") {
                 action = "build";
               } else {
                 agents = selected.startsWith("GROUP:") ? selected.slice(6).split('|') : [selected];
@@ -177,24 +181,24 @@ export function createSendMessageTool(deps: {
           
           let accumulatedText = "";
           if (action === "build") {
-            const [tasksForBuild, archForBuild] = await Promise.all([
+            const model = await readActiveModel(stateDir);
+            const [tasksForBuild, buildReadiness] = await Promise.all([
               client.getTasks(activeProjectId).catch(() => null),
-              client.getArchitecture(activeProjectId).catch(() => null),
+              getBuildTasksReadiness(client, activeProjectId, model),
             ]);
-            const canStartBuilding = hasGeneratedData(tasksForBuild) && hasGeneratedData(archForBuild);
             log.info("start_building selected readiness decision", {
               projectId: activeProjectId,
-              hasTasks: hasGeneratedData(tasksForBuild),
-              hasArchitecture: hasGeneratedData(archForBuild),
-              canStartBuilding,
+              canStartBuilding: buildReadiness.canStart,
+              phaseId: buildReadiness.phaseId,
+              blockingReason: buildReadiness.state.blocking_reason,
+              runnableTaskCount: buildReadiness.state.runnable_tasks?.length ?? 0,
             });
-            if (!canStartBuilding) {
+            if (!buildReadiness.canStart) {
               return {
-                content: [{ type: "text", text: "Start Building is not available yet. Architecture and tasks must be generated first." }],
-                details: { projectId: activeProjectId, action: "build", blocked: true },
+                content: [{ type: "text", text: buildTasksUnavailableMessage(buildReadiness) }],
+                details: { projectId: activeProjectId, action: "build", blocked: true, reason: buildReadiness.state.blocking_reason },
               };
             }
-            const model = await readActiveModel(stateDir);
             const creditCheck = await precheckStartBuildingCredits(client, activeProjectId, tasksForBuild, model, [], siteUrl);
             if (!creditCheck.allowed) {
               return {
@@ -214,7 +218,7 @@ export function createSendMessageTool(deps: {
               activeModel: model,
             });
             try {
-              await client.startBuilding(activeProjectId, model);
+              await client.startBuilding(activeProjectId, model, buildReadiness.phaseId);
             } catch (err) {
               const insufficientCreditsText = getInsufficientCreditsMessageFromError(err, siteUrl);
               if (insufficientCreditsText) {
@@ -302,6 +306,14 @@ export function createSendMessageTool(deps: {
             });
           }
 
+          if (action === "trigger" && hasStartAction(agents)) {
+            const result = await getScheduledActionResult(client, activeProjectId, await readActiveModel(stateDir), {
+              stateDir, sessionId, timeoutMs: deadline - Date.now(), signal: _signal, afterStart: true,
+              onProgress: (label) => { void stream(onUpdate, `Waiting for automatic **${label}**.`); },
+            });
+            if (result) return result;
+          }
+
           // Monitor logs live
           let hasCompletedAgent = false;
           let pausedForReview = false;
@@ -375,6 +387,15 @@ export function createSendMessageTool(deps: {
             eventEndedWithStartBuildingMessage,
           });
 
+          const scheduledResult = await getScheduledActionResult(client, activeProjectId, await readActiveModel(stateDir), {
+            stateDir,
+            sessionId,
+            timeoutMs: deadline - Date.now(),
+            signal: _signal,
+            onProgress: (label) => { void stream(onUpdate, `${accumulatedText}\n\nWaiting for automatic **${label}**.`); },
+          });
+          if (scheduledResult) return scheduledResult;
+
           // Show suggestions at the end
           let finalAgents: string[] = [];
           let finalMessageId = messageId;
@@ -423,10 +444,12 @@ export function createSendMessageTool(deps: {
           let hasArchitectureAndTasks = false;
           let canBuildForPlan = false;
           try {
-            const [arch, tasks, hasReviewBuildSystemMessage] = await Promise.all([
+            const activeModelForReadiness = await readActiveModel(stateDir);
+            const [arch, tasks, hasReviewBuildSystemMessage, buildReadiness] = await Promise.all([
               client.getArchitecture(activeProjectId).catch(() => null),
               client.getTasks(activeProjectId).catch(() => null),
               client.hasReviewBuildSystemMessage(activeProjectId).catch(() => false),
+              getBuildTasksReadiness(client, activeProjectId, activeModelForReadiness, 2),
             ]);
 
             const hasArchitecture = hasGeneratedData(arch);
@@ -439,24 +462,27 @@ export function createSendMessageTool(deps: {
               hasTasks,
               hasReviewBuildSystemMessage,
               hasReviewBuildPhase,
-              willShow: hasArchitectureAndTasks && hasReviewBuildPhase,
+              executionStateCanStart: buildReadiness.canStart,
+              phaseId: buildReadiness.phaseId,
+              blockingReason: buildReadiness.state.blocking_reason,
+              willShow: hasArchitectureAndTasks && buildReadiness.canStart,
             });
 
-            if (hasArchitectureAndTasks) {
+            if (buildReadiness.canStart) {
               const share = await client.createDesignShare(activeProjectId).catch(() => null);
               readinessText = `\n\n🎉 **Project Ready for Building!**\n`;
               if (share?.share_url) {
                 readinessText += `🎨 **Design Preview:** [${share.share_url}](${share.share_url})\n`;
               }
-              canBuildForPlan = true;
+              canBuildForPlan = buildReadiness.canStart;
               log.info("start_building show decision", {
                 projectId: activeProjectId,
                 canBuildForPlan,
               });
 
-              // Add "Start Building" to the agents if not already there
+              // The execution-state endpoint is authoritative for Build Tasks.
               if (canBuildForPlan) {
-                const canShowStartBuilding = hasReviewBuildPhase;
+                const canShowStartBuilding = buildReadiness.canStart;
                 const backendResumeSuggestions = finalAgents.filter((agent) => agent === "continue" || agent === "review");
                 const hasBackendContinue = backendResumeSuggestions.includes("continue");
                 log.info("agent_logs continue override decision", {
@@ -485,7 +511,7 @@ export function createSendMessageTool(deps: {
                       ? "resume_completed_with_architecture_tasks_and_review_build_signal"
                       : "architecture_tasks_and_review_build_signal",
                   });
-                  finalAgents = ["start_building"];
+                  finalAgents = ["start_building", "review"];
                 } else {
                   readinessText += hasReviewBuildPhase
                     ? `\n8080.ai is still finishing the latest agent step. I will show Continue only after 8080.ai exposes it.`
@@ -512,7 +538,7 @@ export function createSendMessageTool(deps: {
             log.info("Readiness check error", err);
           }
 
-          finalAgents = filterStartBuildingAgents(finalAgents, hasArchitectureAndTasks && canBuildForPlan);
+          finalAgents = filterStartBuildingAgents(finalAgents, canBuildForPlan);
           if (action === "resume" && finalAgents.length === 0 && !hasArchitectureAndTasks) {
             log.info("resume ended before generated checkpoint; no review actions exposed yet", {
               projectId: activeProjectId,
@@ -653,19 +679,14 @@ export function createSendMessageTool(deps: {
         // ----------------------------------------------------------------
         // Fetch pending agents from project status if none found in stream
         // ----------------------------------------------------------------
-        let finalPendingButtons: any[] | undefined = undefined;
-        if ((suggestedAgents.length === 0 || !suggestionMessageId) && !isQuestion && cleanText) {
-          try {
-            const status = await client.getProjectStatus(activeProjectId);
-            const pending = extractPendingSuggestion(status.pending_suggested_agents);
-            if (suggestedAgents.length === 0) suggestedAgents = pending.agents;
-            if (pending.messageId) suggestionMessageId = pending.messageId;
-            finalPendingButtons = pending.buttons;
-          } catch { }
-        }
-
-        if (!streamSuggestedAgents.includes("plan_all")) {
-          suggestedAgents = suggestedAgents.filter((agent) => agent !== "plan_all");
+        let finalPendingButtons: any[] | undefined;
+        if (!isQuestion) {
+          const status = await client.getProjectStatus(activeProjectId).catch(() => null);
+          let pending = extractPendingSuggestion(status?.pending_suggested_agents);
+          if (suggestedAgents.length === 0) suggestedAgents = pending.agents;
+          if (pending.messageId) suggestionMessageId = pending.messageId;
+          if (hasStartAction(suggestedAgents)) pending = await holdStartForSelection(client, activeProjectId, pending, suggestionMessageId);
+          finalPendingButtons = pending.buttons;
         }
         if (isQuestion) {
           suggestedAgents = [];
@@ -689,9 +710,29 @@ export function createSendMessageTool(deps: {
           : undefined;
         const agentText = groupedAgents.length > 0 ? buildSuggestedAgentsText(activeProjectId, groupedAgents, cleanText, continueButtonLabel, finalPendingButtons) : "";
 
-        let finalResponse = cleanText;
+        let taskListText = "";
+        try {
+          const tasksResponse = await client.getTasks(activeProjectId);
+          const formattedTasks = formatProjectTasks(activeProjectId, tasksResponse);
+          taskListText = formattedTasks.text;
+          log.info("send_message tasks attached to Tech Lead response", {
+            projectId: activeProjectId,
+            totalTasks: formattedTasks.totalTasks,
+            statusCounts: formattedTasks.statusCounts,
+          });
+        } catch (taskErr) {
+          log.info("send_message task fetch failed; returning Tech Lead response without tasks", {
+            projectId: activeProjectId,
+            error: taskErr instanceof Error ? taskErr.message : String(taskErr),
+          });
+        }
+
+        let finalResponse = hasStartAction(groupedAgents) ? manualStartText(cleanText) : cleanText;
+        if (taskListText && cleanText) {
+          finalResponse += `${finalResponse.trim() ? "\n\n" : ""}${taskListText}`;
+        }
         if (!isQuestion && groupedAgents.length > 0) {
-          finalResponse += agentText;
+          finalResponse += `${finalResponse.trim() ? "\n\n" : ""}${agentText}`;
         }
 
         // SAVE the suggestions so they can be picked up by a subsequent numeric selection (e.g. typing "1")
@@ -703,6 +744,10 @@ export function createSendMessageTool(deps: {
             messageId: suggestionMessageId,
             buttons: finalPendingButtons,
           });
+        }
+
+        if (hasStartAction(groupedAgents)) {
+          return exactToolResult(finalResponse, { projectId: activeProjectId, suggestions: groupedAgents }, presentation);
         }
 
         if (finalResponse) {
