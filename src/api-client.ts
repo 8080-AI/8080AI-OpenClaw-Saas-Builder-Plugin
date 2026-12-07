@@ -2,6 +2,7 @@
 // 8080.ai API Client
 
 // ---------------------------------------------------------------------------
+import { randomUUID } from "node:crypto";
 import { createParser } from "eventsource-parser";
 import { ApiKeyExpiredError, readApiKey } from "./api-key.ts";
 import { extractEventSuggestion, type PendingSuggestion } from "./suggested-agents.ts";
@@ -38,6 +39,10 @@ export type PlanningStatus = {
   run_status?: string | null;
   pipeline_run_status?: string | null;
   cancelled_phase?: string | null;
+  pipeline_run_id?: string | null;
+  failed_step?: string | null;
+  failure_message?: string | null;
+  failure_action?: { label: string; content: string } | null;
   [key: string]: unknown;
 };
 
@@ -527,6 +532,30 @@ function authHeaders(opts: ClientOpts): Record<string, string> {
   };
 }
 
+// Temporary diagnostic for local Retry testing.
+async function fetchWithLocalConnectionLog(url: string, init: RequestInit): Promise<Response> {
+  const origin = URL.canParse(url) ? new URL(url).origin : undefined;
+  if (origin !== "http://localhost:3000" && origin !== "http://127.0.0.1:3000") {
+    return fetch(url, init);
+  }
+
+  const method = init.method ?? "GET";
+  log.info("[local connection] sending request", { origin, method });
+  try {
+    const response = await fetch(url, init);
+    log.info("[local connection] received HTTP response", {
+      origin,
+      method,
+      status: response.status,
+      responseOrigin: URL.canParse(response.url) ? new URL(response.url).origin : undefined,
+    });
+    return response;
+  } catch (error) {
+    log.error("[local connection] request failed before receiving HTTP response", { origin, method });
+    throw error;
+  }
+}
+
 async function apiFetch(
   opts: ClientOpts,
   method: string,
@@ -541,7 +570,7 @@ async function apiFetch(
     hasBody: body !== undefined,
     sendsOpenClawApiKeyHeader: true,
   });
-  const res = await fetch(url, {
+  const res = await fetchWithLocalConnectionLog(url, {
     method,
     headers: {
       ...authHeaders(opts),
@@ -664,7 +693,7 @@ export function createApiClient(opts: ClientOpts) {
       sendsOpenClawApiKeyHeader: true,
       apiKeyLength: opts.apiKey.length,
     });
-    const res = await fetch(url, { ...init, headers });
+    const res = await fetchWithLocalConnectionLog(url, { ...init, headers });
     log.info("api_client fetch_with_auth response", {
       method: init.method ?? "GET",
       url,
@@ -839,12 +868,13 @@ export function createApiClient(opts: ClientOpts) {
 
     // 8080.ai uses /projects/{id} (no slash) for detail
     // API returns ProjectDetailResponse: { project: {...}, messages: [...], pending_suggested_agents: {...} }
-    async getProjectStatus(projectId: string): Promise<ProjectStatus> {
+    async getProjectStatus(projectId: string, options?: { requireAutoRuns?: boolean }): Promise<ProjectStatus> {
       const [raw, autoRuns] = await Promise.all([
         get(`/projects/${projectId}`) as Promise<Record<string, unknown>>,
         get(`/projects/${projectId}/auto-runs`)
           .then(normalizeAutoRuns)
           .catch((err) => {
+            if (options?.requireAutoRuns) throw err;
             log.info("project_auto_runs fetch failed", {
               projectId,
               error: err instanceof Error ? err.message : String(err),
@@ -929,6 +959,37 @@ export function createApiClient(opts: ClientOpts) {
       return { status: typeof status === "string" ? status : "not_scheduled" };
     },
 
+    async retryPlanning(
+      projectId: string,
+      sessionId?: string,
+      action: { phase: "auto" | "first_page"; label: string } = { phase: "auto", label: "Retry" },
+    ): Promise<string> {
+      const path = `/projects/${encodeURIComponent(projectId)}/action-bar-invocations`;
+      const body = {
+        entry_id: null,
+        phase: action.phase,
+        button_key: "continue",
+        session_id: sessionId ?? null,
+        invocation_id: randomUUID(),
+        displayed_label: action.label,
+      };
+      const registration = await post(path, body).catch((error) => {
+        if (!(error instanceof TypeError)) throw error;
+        return post(path, body);
+      }) as { id?: string; planning_run_id?: string; session_id?: string | null } | null;
+      if (!registration?.id || !registration.planning_run_id) {
+        throw new Error("8080.ai did not return a planning invocation and run ID.");
+      }
+
+      await post("/chat/resume-design", {
+        project_id: projectId,
+        phase: action.phase,
+        session_id: registration.session_id === undefined ? sessionId ?? null : registration.session_id,
+        planning_action_invocation_id: registration.id,
+      });
+      return registration.planning_run_id;
+    },
+
     // Resume the design pipeline after user review gate
     // POST /chat/resume-design with { project_id, phase }
     async resumeDesign(projectId: string): Promise<void> {
@@ -944,6 +1005,15 @@ export function createApiClient(opts: ClientOpts) {
 
     async getDesignPages(projectId: string): Promise<unknown> {
       return get(`/projects/${projectId}/design-pages`);
+    },
+
+    async preparePlanningTaskPreview(projectId: string, entryId: string, buttonKey = "start"): Promise<void> {
+      await post(`/projects/${encodeURIComponent(projectId)}/planning-task-preview`, {
+        entry_id: entryId,
+        phase: "agent_suggestion",
+        button_key: buttonKey,
+        session_id: null,
+      });
     },
 
     async getTasks(projectId: string): Promise<unknown> {

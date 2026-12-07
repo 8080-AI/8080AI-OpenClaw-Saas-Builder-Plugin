@@ -1,3 +1,4 @@
+import { PLANNING_RETRY } from "./planning-retry.ts";
 
 // Builds A2UI JSONL for the Review / Continue button pair shown after the
 // requirement document is ready. Each line is a JSON object.
@@ -95,16 +96,6 @@ function normalizeActionLabel(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
-// Generate All Pages is included defensively for an exact backend entry, even
-// though the backend does not currently schedule it. getScheduledAutoRun's
-// label check prevents a Generate Architecture timer from leaking onto it.
-const SUPPORTED_TIMED_ACTION_LABELS = new Set([
-  "start",
-  "generate first page",
-  "generate all pages",
-  "generate architecture",
-]);
-
 function getAutoRunButtonKey(agent: string): "start" | "continue" | undefined {
   if (agent === "plan_all" || (agent.startsWith("GROUP:") && agent.slice(6).split("|").includes("plan_all"))) {
     return "start";
@@ -154,15 +145,13 @@ function buildWaitButtonValue(projectId: string, autoRun: ScheduledAutoRun): str
 
 function buildAutoRunNote(autoRun: ScheduledAutoRun | undefined): string {
   if (!autoRun) return "";
-  const label = normalizeActionLabel(autoRun.label);
-  if (!SUPPORTED_TIMED_ACTION_LABELS.has(label)) return "";
 
   const fireAt = Date.parse(autoRun.fire_at);
   const serverNow = autoRun.server_now ? Date.parse(autoRun.server_now) : Number.NaN;
   const seconds = Number.isFinite(serverNow)
     ? Math.max(0, Math.ceil((fireAt - serverNow) / 1000))
     : 30;
-  return `Note: ${autoRun.label} will trigger automatically on 8080.ai in ${seconds} second${seconds === 1 ? "" : "s"}. To run it manually, choose Wait first, then choose ${autoRun.label}.`;
+  return `Note: ${autoRun.label} will trigger automatically on 8080.ai in ${seconds} second${seconds === 1 ? "" : "s"}.`;
 }
 
 export function getLabelForAgent(
@@ -170,6 +159,9 @@ export function getLabelForAgent(
   continueButtonLabel?: string | boolean,
   backendButtons?: BackendButton[]
 ): string {
+  if (agent === PLANNING_RETRY) {
+    return backendButtons?.find((button) => button.key === PLANNING_RETRY)?.label ?? "Retry Planning";
+  }
   // Keep the plan-all action name concise regardless of the legacy label
   // returned by the backend.
   if (
@@ -269,6 +261,7 @@ function choiceStyle(choice: SuggestedAgentChoice): "primary" | "secondary" {
   if (choice.kind === "wait") return "secondary";
   const agent = choice.agent ?? "";
   return (
+    agent === PLANNING_RETRY ||
     agent === "plan_all" ||
     agent.includes("plan_all") ||
     agent === "continue" ||
@@ -293,15 +286,14 @@ function buildAgentButtonValue(projectId: string, agent: string): string {
 
 /**
  * Returns choices in the same order shown in the plain-text response.
- * Start remains the primary first step when it has a scheduled auto-run;
- * Wait follows it as the cancellation option. Other scheduled actions retain
- * the existing Wait-first ordering.
+ * Only explicit legacy callers can request a cancellation choice.
  */
 export function buildSuggestedAgentChoices(
   projectId: string,
   agents: string[],
   continueButtonLabel?: string | boolean,
-  backendButtons?: BackendButton[]
+  backendButtons?: BackendButton[],
+  includeHiddenWait = false
 ): SuggestedAgentChoice[] {
   return agents.flatMap((agent) => {
     const label = getLabelForAgent(agent, continueButtonLabel, backendButtons);
@@ -312,16 +304,14 @@ export function buildSuggestedAgentChoices(
       agent,
     };
     const autoRun = getScheduledAutoRun(agent, label, backendButtons);
-    if (!autoRun) return [actionChoice];
+    if (!autoRun || !includeHiddenWait) return [actionChoice];
     const waitChoice: SuggestedAgentChoice = {
       kind: "wait" as const,
       label: "Wait",
       value: buildWaitButtonValue(projectId, autoRun),
       entryId: autoRun.entry_id,
     };
-    return normalizeActionLabel(label) === "start"
-      ? [actionChoice, waitChoice]
-      : [waitChoice, actionChoice];
+    return [actionChoice, waitChoice];
   });
 }
 
@@ -362,8 +352,6 @@ export function buildSuggestedAgentsPresentation(
   const buttons = choices.map((choice, index) => ({
     label: choice.label,
     value: choice.value,
-    // Commands are handled by the plugin before agent invocation, so pressing
-    // Wait does not spend part of the countdown waiting for an LLM turn.
     action: { type: "command" as const, command: `/ai8080 select-button ${index + 1}` },
     style: choiceStyle(choice),
   }));
@@ -452,10 +440,6 @@ export function buildSuggestedAgentsText(
 
   const choices = buildSuggestedAgentChoices(projectId, agents, continueButtonLabel, backendButtons);
   const lines = choices.map((choice, index) => `${index + 1}. ${choice.label}`);
-  const waitIndex = choices.findIndex((choice) => choice.kind === "wait");
-  const directWaitHint = waitIndex >= 0
-    ? `OpenClaw Chat fallback: \`/ai8080 select-button ${waitIndex + 1}\` cancels the automatic action directly without waiting for the model.`
-    : "";
   const note = agents
     .map((agent) => {
       const label = getLabelForAgent(agent, continueButtonLabel, backendButtons);
@@ -463,5 +447,5 @@ export function buildSuggestedAgentsText(
     })
     .find(Boolean);
 
-  return `### Suggested Next Steps:\n${lines.join("\n")}\n${note ? `\n${note}\n` : ""}${directWaitHint ? `\n${directWaitHint}\n` : ""}`;
+  return `### Suggested Next Steps:\n${lines.join("\n")}\n${note ? `\n${note}\n` : ""}`;
 }

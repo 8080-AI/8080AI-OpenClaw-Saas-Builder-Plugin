@@ -1,3 +1,4 @@
+import { getPlanningRecoverySuggestion } from "./planning-retry.ts";
 import { Type } from "@sinclair/typebox";
 import { requireAuthenticatedClient, AuthError, checkGenerateFirstPageCondition, determineContinueButtonLabel, getDesignPageRecords, hasCompletedDesignPages } from "./api-client.ts";
 import { extractPendingSuggestion } from "./suggested-agents.ts";
@@ -10,6 +11,7 @@ import { readActiveModel } from "./model-state.ts";
 export function createProjectStatusTool(deps: {
   stateDir: () => string;
   apiBaseUrl: string;
+  sessionId: string;
 }) {
   return {
     name: "ai8080_get_project_status",
@@ -95,7 +97,7 @@ export function createProjectStatusTool(deps: {
           }
         }
 
-        const pending = extractPendingSuggestion(status.pending_suggested_agents);
+        let pending = extractPendingSuggestion(status.pending_suggested_agents);
         let agents = pending.agents;
         let presentation: unknown;
 
@@ -111,7 +113,13 @@ export function createProjectStatusTool(deps: {
           });
           return null;
         });
-        if (buildReadiness?.canStart) {
+        const planning = buildReadiness?.planningStatus ?? await client.getPlanningStatus(projectId).catch(() => undefined);
+        const failure = buildReadiness?.canStart ? undefined : await getPlanningRecoverySuggestion(client, projectId, planning, pending);
+        if (failure) {
+          pending = failure;
+          agents = failure.agents;
+          lines.push("", failure.agents.includes("continue") ? "Planning was stopped. Choose Continue to resume." : "Planning stopped before this step could finish.");
+        } else if (buildReadiness?.canStart) {
           agents = ["start_building", "review"];
           log.info("project_status replaced planning suggestions with Build Tasks", {
             projectId,

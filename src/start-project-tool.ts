@@ -1,3 +1,4 @@
+import { hasStartAction, holdStartForSelection, manualStartText } from "./manual-start.ts";
 import { Type } from "@sinclair/typebox";
 import { requireAuthenticatedClient, AuthError, filterStartBuildingAgents } from "./api-client.ts";
 import { buildSuggestedAgentsPresentation, buildSuggestedAgentsText } from "./review-continue.ts";
@@ -172,23 +173,20 @@ export function createStartProjectTool(deps: {
         // endpoint's `pending_suggested_agents` field after stream ends.
         // ----------------------------------------------------------------
         let pendingButtons: any[] | undefined;
-        if (projectId) {
-          try {
-            const status = await client.getProjectStatus(projectId);
-            const pending = extractPendingSuggestion(status.pending_suggested_agents);
-            if (suggestedAgents.length === 0) suggestedAgents.push(...pending.agents);
-            if (pending.messageId) suggestionMessageId = pending.messageId;
-            pendingButtons = pending.buttons;
-            log.info("Fetched pending agents from status", suggestedAgents);
-          } catch (statusErr) {
-            log.info("Failed to fetch project status for agents", statusErr);
+        const isQuestion = stripA2UI(accumulatedText).trim().endsWith("?");
+        if (projectId && !isQuestion) {
+          const status = await client.getProjectStatus(projectId).catch(() => null);
+          let pending = extractPendingSuggestion(status?.pending_suggested_agents);
+          if (suggestedAgents.length === 0) suggestedAgents = pending.agents;
+          if (pending.messageId) suggestionMessageId = pending.messageId;
+          if (hasStartAction(suggestedAgents)) {
+            pending = await holdStartForSelection(client, projectId, pending, suggestionMessageId);
+            accumulatedText = manualStartText(accumulatedText);
           }
+          pendingButtons = pending.buttons;
         }
 
-        if (suggestedAgents.length > 0) {
-          log.info("start_building suggestions decision", { projectId, pending: suggestedAgents, allowStartBuilding: false });
-          suggestedAgents = filterStartBuildingAgents(suggestedAgents, false);
-        }
+        suggestedAgents = isQuestion ? [] : filterStartBuildingAgents(suggestedAgents, false);
 
         const groupedAgents = groupAgents(suggestedAgents);
         if (suggestedAgents.length > 0) {
@@ -199,9 +197,6 @@ export function createStartProjectTool(deps: {
             buttons: pendingButtons,
           });
         }
-
-        const cleanText = stripA2UI(accumulatedText);
-        const isQuestion = cleanText.trim().endsWith("?");
 
         let taskListText = "";
         try {
@@ -220,7 +215,7 @@ export function createStartProjectTool(deps: {
           });
         }
 
-        let finalResponse = cleanText;
+        let finalResponse = stripA2UI(accumulatedText);
         if (!finalResponse.trim()) {
           finalResponse =
             `Project \`${projectId}\` was created, but 8080.ai did not return an assistant response from /stream-trigger yet. ` +

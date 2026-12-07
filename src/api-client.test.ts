@@ -437,7 +437,7 @@ test("integration tests", async (t) => {
     }],
   };
 
-  async function assertDirectWaitRequest(run: () => Promise<unknown>) {
+  async function assertWaitDoesNotCancel(run: () => Promise<unknown>) {
     const requests: Array<{ url: string; init?: RequestInit }> = [];
     globalThis.fetch = async (input, init) => {
       requests.push({ url: String(input), init });
@@ -447,14 +447,10 @@ test("integration tests", async (t) => {
     await writeLatestSuggestions(testStateDir, "test-session", scheduledWaitSuggestions);
     await run();
 
-    assert.strictEqual(requests.length, 1, "Wait must be the first and only API request");
-    assert.ok(requests[0].url.endsWith("/projects/test-proj/auto-runs/offer/wait"));
-    assert.strictEqual(requests[0].init?.method, "POST");
-    assert.strictEqual(requests[0].init?.body, undefined);
-    assert.strictEqual(new Headers(requests[0].init?.headers).get("Content-Type"), "application/json");
+    assert.ok(requests.every(({ url }) => !url.endsWith("/auto-runs/offer/wait")));
   }
 
-  await t.test("natural-language Wait immediately posts the bodyless cancellation request", async () => {
+  await t.test("natural-language Wait does not cancel the scheduled action", async () => {
     const tool = createSelectButtonTool({
       stateDir: () => testStateDir,
       siteUrl: "http://localhost",
@@ -462,16 +458,16 @@ test("integration tests", async (t) => {
       sessionId: "test-session",
     });
 
-    await assertDirectWaitRequest(() => tool.execute("id-wait", { choice: "wait" }, undefined, () => {}));
+    await assertWaitDoesNotCancel(() => tool.execute("id-wait", { choice: "wait" }, undefined, () => {}));
   });
 
-  await t.test("slash-command Wait immediately posts the bodyless cancellation request", async () => {
+  await t.test("the former Wait button number does not cancel the scheduled action", async () => {
     const command = create8080Command(
       { runtime: { state: { resolveStateDir: () => testStateDir } } },
       { siteUrl: "http://localhost", apiBaseUrl: "http://localhost", sessionId: "test-session" }
     );
 
-    await assertDirectWaitRequest(() => command.handler({ args: "select-button 2" }));
+    await assertWaitDoesNotCancel(() => command.handler({ args: "select-button 2" }));
   });
 
   await t.test("should resolve choice and execute continue tool successfully", async () => {

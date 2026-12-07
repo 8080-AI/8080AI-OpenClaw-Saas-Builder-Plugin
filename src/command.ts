@@ -1,3 +1,6 @@
+import { PLANNING_RETRY, runPlanningRetry } from "./planning-retry.ts";
+import { getScheduledActionResult } from "./scheduled-action-result.ts";
+import { hasStartAction, holdStartForSelection, manualStartText } from "./manual-start.ts";
 import { cleanApiKey, validateApiKey, writeApiKey } from "./api-key.ts";
 import { AuthError, AGENT_DISPLAY_NAMES, type BuildStep, requireAuthenticatedClient, filterStartBuildingAgents, isReviewArchitectureStartBuildingChatMessage, isPauseForReviewText, determineContinueButtonLabel } from "./api-client.ts";
 import { readActiveProject, writeActiveProject } from "./project-state.ts";
@@ -9,9 +12,8 @@ import {
   buildSuggestedAgentsJsonl,
   buildSuggestedAgentsPresentation,
   buildSuggestedAgentsText,
-  parseButtonValue,
 } from "./review-continue.ts";
-import { consumeAutoRunSuggestion, writeLatestSuggestions, readLatestSuggestions } from "./suggestions-state.ts";
+import { writeLatestSuggestions, readLatestSuggestions } from "./suggestions-state.ts";
 import { readActiveModel } from "./model-state.ts";
 import { extractPendingSuggestion } from "./suggested-agents.ts";
 import { formatProjectTasks, formatStartBuildingTasks } from "./task-summary.ts";
@@ -171,28 +173,16 @@ export function create8080Command(
             // Store project_id in session state
             await writeActiveProject(stateDir, projectId, sessionId);
 
-            let pendingButtons: any[] | undefined = undefined;
-            if (suggestedAgents.length === 0 || !suggestionMessageId) {
-              try {
-                const status = await client.getProjectStatus(projectId);
-                const pending = extractPendingSuggestion(status.pending_suggested_agents);
-                if (suggestedAgents.length === 0) suggestedAgents.push(...pending.agents);
-                if (pending.messageId) suggestionMessageId = pending.messageId;
-                pendingButtons = pending.buttons;
-              } catch (statusErr) {
-                log.info("Failed to fetch project status for command suggestions", statusErr);
-              }
-            } else {
-              try {
-                const status = await client.getProjectStatus(projectId);
-                const pending = extractPendingSuggestion(status.pending_suggested_agents);
-                pendingButtons = pending.buttons;
-              } catch {}
+            const status = await client.getProjectStatus(projectId).catch(() => null);
+            let pending = extractPendingSuggestion(status?.pending_suggested_agents);
+            if (suggestedAgents.length === 0) suggestedAgents = pending.agents;
+            if (pending.messageId) suggestionMessageId = pending.messageId;
+            if (hasStartAction(suggestedAgents) && !stripA2UI(responseText).trim().endsWith("?")) {
+              pending = await holdStartForSelection(client, projectId, pending, suggestionMessageId);
+              responseText = manualStartText(responseText);
             }
-
-            if (suggestedAgents.length > 0) {
-              suggestedAgents = filterStartBuildingAgents(suggestedAgents, false);
-            }
+            const pendingButtons = pending.buttons;
+            suggestedAgents = filterStartBuildingAgents(suggestedAgents, false);
 
             const groupedAgents = groupAgents(suggestedAgents);
             if (suggestedAgents.length > 0) {
@@ -412,7 +402,7 @@ export function create8080Command(
 
         // ------------------------------------------------------------------
         case "select": {
-          const choice = rest[0]?.trim();
+          const choice = rest.join(" ").trim();
           if (!choice) {
             return { text: "Usage: `/ai8080 select <number>`\n\nRun `/ai8080 list` first to see available projects." };
           }
@@ -491,18 +481,16 @@ export function create8080Command(
               }
             });
 
-            let pendingButtons: any[] | undefined = undefined;
-            try {
-              const status = await client.getProjectStatus(projectId);
-              const pending = extractPendingSuggestion(status.pending_suggested_agents);
-              if (suggestedAgents.length === 0) suggestedAgents = pending.agents;
-              if (!lastMessageId) lastMessageId = pending.messageId;
-              pendingButtons = pending.buttons;
-            } catch {}
-
-            if (suggestedAgents.length > 0) {
-              suggestedAgents = filterStartBuildingAgents(suggestedAgents, false);
+            const status = await client.getProjectStatus(projectId).catch(() => null);
+            let pending = extractPendingSuggestion(status?.pending_suggested_agents);
+            if (suggestedAgents.length === 0) suggestedAgents = pending.agents;
+            if (pending.messageId) lastMessageId = pending.messageId;
+            if (hasStartAction(suggestedAgents) && !stripA2UI(responseText).trim().endsWith("?")) {
+              pending = await holdStartForSelection(client, projectId, pending, suggestionMessageId);
+              responseText = manualStartText(responseText);
             }
+            const pendingButtons = pending.buttons;
+            suggestedAgents = filterStartBuildingAgents(suggestedAgents, false);
 
             const groupedAgents = groupAgents(suggestedAgents);
             if (suggestedAgents.length > 0) {
@@ -579,20 +567,17 @@ export function create8080Command(
           const normalizedChoice = normalizeChoiceText(choice);
           const num = parseInt(choice, 10);
           let selectedAgent: string | undefined;
-          let selectedValue: string | undefined;
           if (!isNaN(num)) {
             if (num < 1 || num > displayedChoices.length) {
               return { text: `⚠️  "${choice}" is not valid. Pick a number between 1 and ${displayedChoices.length}.` };
             }
             const selected = displayedChoices[num - 1];
             selectedAgent = selected?.agent;
-            selectedValue = selected?.value;
           } else {
             const displayedChoice = displayedChoices.find((candidate) =>
               normalizeChoiceText(candidate.label) === normalizedChoice
             );
             selectedAgent = displayedChoice?.agent;
-            selectedValue = displayedChoice?.value;
 
             selectedAgent ??= suggestions.agents.find((agent) => {
               const normalizedAgent = normalizeChoiceText(agent);
@@ -608,49 +593,24 @@ export function create8080Command(
               });
             }
             if (!selectedAgent) {
-              const parsedDisplayedChoice = selectedValue ? parseButtonValue(selectedValue) : null;
-              if (parsedDisplayedChoice?.action !== "wait") {
-                return { text: `⚠️  "${choice}" is not valid. Pick a number between 1 and ${displayedChoices.length}, or use an option name like \`wait\` or \`start-building\`.` };
-              }
+              return { text: `⚠️  "${choice}" is not valid. Pick a number between 1 and ${displayedChoices.length}, or use an option name like \`start-building\`.` };
             }
           }
 
           log.info("select-button resolved selection", {
             choice,
             selectedAgent,
-            selectedValue,
             suggestions: suggestions.agents,
           });
 
           try {
             const client = await requireAuthenticatedClient(stateDir, apiBaseUrl);
-            const parsedSelection = selectedValue ? parseButtonValue(selectedValue) : null;
-
-            if (parsedSelection?.action === "wait" && parsedSelection.entryId) {
-              // Cancel first: an extra status request here would consume part
-              // of the short auto-run countdown for no functional benefit.
-              const result = await client.waitForAutoRun(parsedSelection.projectId, parsedSelection.entryId);
-              await consumeAutoRunSuggestion(
-                stateDir,
-                sessionId,
-                parsedSelection.projectId,
-                parsedSelection.entryId
-              );
-              if (result.status === "cancelled") {
-                const label = parsedSelection.label || "the action";
-                return {
-                  text:
-                    `Automatic ${label} was cancelled. Choose ${label} when you are ready to trigger it manually.` +
-                    `\n\n### Suggested Next Steps:\n1. ${label}`,
-                };
-              }
-              return {
-                text: "That automatic action is no longer scheduled; it may already be running or completed.",
-              };
-            }
-
             if (!selectedAgent) {
               return { text: `⚠️  "${choice}" is not a valid action.` };
+            }
+
+            if (selectedAgent === PLANNING_RETRY) {
+              return { text: await runPlanningRetry(client, suggestions.projectId, { timeoutMs: 30_000 }) };
             }
 
             const activeModel = await readActiveModel(stateDir);
@@ -784,6 +744,11 @@ export function create8080Command(
                 progressTimeoutMs: 180_000,
                 maxTimeoutMs: 180_000,
               });
+              const scheduledResult = await getScheduledActionResult(client, suggestions.projectId, activeModel, {
+                stateDir, sessionId, timeoutMs: 420_000,
+              });
+              if (scheduledResult) return { text: scheduledResult.content[0].text, presentation: scheduledResult.presentation };
+
               // Check if any of the three endpoints generated data
               log.info("start_building condition-check 1 in command", {
                 projectId: suggestions.projectId,
@@ -1067,7 +1032,13 @@ export function create8080Command(
 
             await client.triggerAgents(suggestions.projectId, agentsToTrigger, suggestions.messageId, activeModel);
 
-            const isPlanAll = selectedAgent === 'plan_all' || selectedAgent.includes('plan_all');
+            const isPlanAll = hasStartAction(agentsToTrigger);
+            if (isPlanAll) {
+              const result = await getScheduledActionResult(client, suggestions.projectId, activeModel, {
+                stateDir, sessionId, timeoutMs: 600_000, afterStart: true,
+              });
+              if (result) return { text: result.content[0].text, presentation: result.presentation };
+            }
 
             let srdContent = "";
             const logs: string[] = [];
@@ -1093,6 +1064,11 @@ export function create8080Command(
               progressTimeoutMs: 180_000,
               maxTimeoutMs: 180_000,
             });
+
+            const scheduledResult = await getScheduledActionResult(client, suggestions.projectId, activeModel, {
+              stateDir, sessionId, timeoutMs: 420_000,
+            });
+            if (scheduledResult) return { text: scheduledResult.content[0].text, presentation: scheduledResult.presentation };
 
             const buildReadinessAfterRun = await getBuildTasksReadiness(
               client,

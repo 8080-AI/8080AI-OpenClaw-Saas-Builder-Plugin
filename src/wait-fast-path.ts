@@ -46,7 +46,8 @@ export function createWaitFastPathHandler(deps: WaitFastPathDeps) {
       suggestions.projectId,
       suggestions.agents,
       undefined,
-      suggestions.buttons
+      suggestions.buttons,
+      choice === "wait"
     );
     const numericChoice = Number.parseInt(choice, 10);
     const selected = Number.isNaN(numericChoice)

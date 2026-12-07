@@ -1,3 +1,5 @@
+import { getScheduledActionResult } from "./scheduled-action-result.ts";
+import { hasStartAction, holdStartForSelection, manualStartText } from "./manual-start.ts";
 import { Type } from "@sinclair/typebox";
 import { requireAuthenticatedClient, AuthError, filterStartBuildingAgents, isPauseForReviewText, isReviewArchitectureStartBuildingChatMessage, checkGenerateFirstPageCondition, determineContinueButtonLabel } from "./api-client.ts";
 import {
@@ -12,7 +14,7 @@ import { extractPendingSuggestion } from "./suggested-agents.ts";
 import { formatProjectTasks, formatStartBuildingTasks } from "./task-summary.ts";
 import { getInsufficientCreditsMessageFromError, precheckStartBuildingCredits } from "./start-building-credits.ts";
 import { getDesignPreviewText } from "./design-preview.ts";
-import { silentToolResult } from "./exact-response.ts";
+import { exactToolResult, silentToolResult } from "./exact-response.ts";
 import { log } from "../logger.ts";
 import { buildTasksUnavailableMessage, getBuildTasksReadiness } from "./build-readiness.ts";
 
@@ -83,6 +85,7 @@ export function createSendMessageTool(deps: {
       _signal: AbortSignal | undefined,
       onUpdate: OnUpdate | undefined
     ): Promise<ToolResult> {
+      const deadline = Date.now() + (params.timeoutMs ?? 600_000);
       const stateDir = deps.stateDir();
       const { siteUrl, apiBaseUrl, sessionId } = deps;
       log.info("send_message received", {
@@ -303,6 +306,14 @@ export function createSendMessageTool(deps: {
             });
           }
 
+          if (action === "trigger" && hasStartAction(agents)) {
+            const result = await getScheduledActionResult(client, activeProjectId, await readActiveModel(stateDir), {
+              stateDir, sessionId, timeoutMs: deadline - Date.now(), signal: _signal, afterStart: true,
+              onProgress: (label) => { void stream(onUpdate, `Waiting for automatic **${label}**.`); },
+            });
+            if (result) return result;
+          }
+
           // Monitor logs live
           let hasCompletedAgent = false;
           let pausedForReview = false;
@@ -375,6 +386,15 @@ export function createSendMessageTool(deps: {
               : undefined,
             eventEndedWithStartBuildingMessage,
           });
+
+          const scheduledResult = await getScheduledActionResult(client, activeProjectId, await readActiveModel(stateDir), {
+            stateDir,
+            sessionId,
+            timeoutMs: deadline - Date.now(),
+            signal: _signal,
+            onProgress: (label) => { void stream(onUpdate, `${accumulatedText}\n\nWaiting for automatic **${label}**.`); },
+          });
+          if (scheduledResult) return scheduledResult;
 
           // Show suggestions at the end
           let finalAgents: string[] = [];
@@ -659,19 +679,14 @@ export function createSendMessageTool(deps: {
         // ----------------------------------------------------------------
         // Fetch pending agents from project status if none found in stream
         // ----------------------------------------------------------------
-        let finalPendingButtons: any[] | undefined = undefined;
-        if (!isQuestion && cleanText) {
-          try {
-            const status = await client.getProjectStatus(activeProjectId);
-            const pending = extractPendingSuggestion(status.pending_suggested_agents);
-            if (suggestedAgents.length === 0) suggestedAgents = pending.agents;
-            if (pending.messageId) suggestionMessageId = pending.messageId;
-            finalPendingButtons = pending.buttons;
-          } catch { }
-        }
-
-        if (!streamSuggestedAgents.includes("plan_all")) {
-          suggestedAgents = suggestedAgents.filter((agent) => agent !== "plan_all");
+        let finalPendingButtons: any[] | undefined;
+        if (!isQuestion) {
+          const status = await client.getProjectStatus(activeProjectId).catch(() => null);
+          let pending = extractPendingSuggestion(status?.pending_suggested_agents);
+          if (suggestedAgents.length === 0) suggestedAgents = pending.agents;
+          if (pending.messageId) suggestionMessageId = pending.messageId;
+          if (hasStartAction(suggestedAgents)) pending = await holdStartForSelection(client, activeProjectId, pending, suggestionMessageId);
+          finalPendingButtons = pending.buttons;
         }
         if (isQuestion) {
           suggestedAgents = [];
@@ -712,7 +727,7 @@ export function createSendMessageTool(deps: {
           });
         }
 
-        let finalResponse = cleanText;
+        let finalResponse = hasStartAction(groupedAgents) ? manualStartText(cleanText) : cleanText;
         if (taskListText && cleanText) {
           finalResponse += `${finalResponse.trim() ? "\n\n" : ""}${taskListText}`;
         }
@@ -729,6 +744,10 @@ export function createSendMessageTool(deps: {
             messageId: suggestionMessageId,
             buttons: finalPendingButtons,
           });
+        }
+
+        if (hasStartAction(groupedAgents)) {
+          return exactToolResult(finalResponse, { projectId: activeProjectId, suggestions: groupedAgents }, presentation);
         }
 
         if (finalResponse) {

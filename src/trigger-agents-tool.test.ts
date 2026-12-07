@@ -39,6 +39,7 @@ test("trigger agent checkpoints include tasks returned by /tasks", async (t) => 
     if (url.endsWith("/chat/trigger-agents") && init?.method === "POST") {
       return Response.json({ status: "triggered" });
     }
+    if (url.endsWith("/projects/test-project/auto-runs")) return Response.json({ auto_runs: [] });
     if (url.endsWith("/projects/test-project/events")) {
       const event = {
         type: "suggested_agents",
@@ -90,7 +91,7 @@ test("trigger agent checkpoints include tasks returned by /tasks", async (t) => 
         id: "test-project",
         phase: "design",
         status: "active",
-        pending_suggested_agents: null,
+        pending_suggested_agents: { agents: ["generate_architecture", "review"], message_id: "message-2" },
         messages: [],
       });
     }

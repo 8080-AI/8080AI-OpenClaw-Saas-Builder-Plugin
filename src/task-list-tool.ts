@@ -12,9 +12,8 @@ export function createTaskListTool(deps: {
   return {
     name: "ai8080_task_list",
     description:
-      "Show a compact list of todo tasks for a selected 8080.ai project. " +
+      "Show all tasks for a selected 8080.ai project, grouped by status. " +
       "Use this for '/ai8080 task-list', 'task-list', 'show project tasks', 'list tasks', or requests to fetch /projects/{project_id}/tasks. " +
-      "Only todo tasks are shown; completed and other-status tasks are omitted. " +
       "Do not use ai8080_list_projects for task-list requests.",
     parameters: Type.Object({
       projectId: Type.Optional(Type.String({

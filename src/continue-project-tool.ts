@@ -1,3 +1,4 @@
+import { getScheduledActionResult } from "./scheduled-action-result.ts";
 import { Type } from "@sinclair/typebox";
 import { AuthError, isPauseForReviewText, isReviewArchitectureStartBuildingChatMessage, requireAuthenticatedClient, determineContinueButtonLabel, getDesignPageRecords, hasCompletedDesignPages } from "./api-client.ts";
 import { buildSuggestedAgentsPresentation, buildSuggestedAgentsText } from "./review-continue.ts";
@@ -42,6 +43,7 @@ export function createContinueProjectTool(deps: {
       _signal: AbortSignal | undefined,
       onUpdate: (partial: { content: { type: "text"; text: string }[] }) => void
     ) {
+      const deadline = Date.now() + (params.timeoutMs ?? 600_000);
       const stateDir = deps.stateDir();
       const { apiBaseUrl, sessionId } = deps;
       let activeProjectId = params.projectId;
@@ -684,6 +686,15 @@ export function createContinueProjectTool(deps: {
         const logsText = "";
 
         const activeModelForReadiness = await readActiveModel(stateDir);
+        const scheduledResult = await getScheduledActionResult(client, activeProjectId, activeModelForReadiness, {
+          stateDir,
+          sessionId,
+          timeoutMs: deadline - Date.now(),
+          signal: _signal,
+          onProgress: (label) => { onUpdate?.({ content: [{ type: "text", text: `Waiting for automatic **${label}**.` }] }); },
+        });
+        if (scheduledResult) return scheduledResult;
+
         const buildReadiness = await getBuildTasksReadiness(
           client,
           activeProjectId,

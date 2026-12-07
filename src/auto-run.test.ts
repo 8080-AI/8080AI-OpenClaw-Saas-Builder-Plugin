@@ -1,3 +1,4 @@
+import { holdStartForSelection } from "./manual-start.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createApiClient } from "./api-client.ts";
@@ -27,7 +28,30 @@ const scheduledStartButton = {
   },
 };
 
-test("scheduled Start renders Start first, Wait second, and a 30-second note", () => {
+test("presenting Start holds only its initial timer and leaves the Start choice available", async () => {
+  const calls: string[] = [];
+  const pending = await holdStartForSelection({
+    async getAutoRuns() {
+      return { auto_runs: [
+        scheduledStartButton.payload,
+        { ...scheduledStartButton.payload, entry_id: "next", button_key: "continue" },
+      ] };
+    },
+    async waitForAutoRun(projectId, entryId) {
+      assert.equal(projectId, "project-123");
+      calls.push(`hold:${entryId}`);
+      return { status: "cancelled" };
+    },
+    async preparePlanningTaskPreview(projectId, entryId) {
+      assert.equal(projectId, "project-123");
+      calls.push(`preview:${entryId}`);
+    },
+  }, "project-123", { agents: ["plan_all"], messageId: "offer", sessionId: "", buttons: [scheduledStartButton] });
+  assert.deepEqual(calls, ["hold:offer", "preview:offer"]);
+  assert.equal(buildSuggestedAgentsText("project-123", pending.agents, "", undefined, pending.buttons), "### Suggested Next Steps:\n1. Start\n");
+});
+
+test("scheduled Start renders only Start and a 30-second note", () => {
   const buttons = [scheduledStartButton];
   const presentation = buildSuggestedAgentsPresentation("project-123", ["plan_all"], "", undefined, buttons);
   const text = buildSuggestedAgentsText("project-123", ["plan_all"], "", undefined, buttons);
@@ -36,28 +60,18 @@ test("scheduled Start renders Start first, Wait second, and a 30-second note", (
   const textBlock = presentation?.blocks.find((block) => block.type === "text");
 
   assert.ok(buttonBlock?.type === "buttons");
-  assert.deepEqual(buttonBlock.buttons.map((button) => button.label), ["Start", "Wait"]);
+  assert.deepEqual(buttonBlock.buttons.map((button) => button.label), ["Start"]);
   assert.deepEqual(buttonBlock.buttons.map((button) => button.action), [
     { type: "command", command: "/ai8080 select-button 1" },
-    { type: "command", command: "/ai8080 select-button 2" },
   ]);
   assert.ok(textBlock?.type === "text");
   assert.match(textBlock.text, /Start will trigger automatically on 8080\.ai in 30 seconds/);
-  assert.match(text, /1\. Start\n2\. Wait/);
-  assert.match(text, /To run it manually, choose Wait first, then choose Start/);
-  assert.match(text, /`\/ai8080 select-button 2` cancels the automatic action directly/);
-  assert.deepEqual(jsonl.buttons.map((button: { label: string }) => button.label), ["Start", "Wait"]);
-
-  const parsed = parseButtonValue(buttonBlock.buttons[1].value ?? "");
-  assert.deepEqual(parsed, {
-    action: "wait",
-    projectId: "project-123",
-    entryId: "offer",
-    label: "Start",
-  });
+  assert.match(text, /1\. Start/);
+  assert.doesNotMatch(text, /Wait|select-button 2/);
+  assert.deepEqual(jsonl.buttons.map((button: { label: string }) => button.label), ["Start"]);
 });
 
-test("saved scheduled Generate First Page derives its label and renders Wait as option 1", () => {
+test("saved scheduled Generate First Page shows its action without Wait", () => {
   const buttons = [{
     ...scheduledStartButton,
     key: "continue",
@@ -79,7 +93,7 @@ test("saved scheduled Generate First Page derives its label and renders Wait as 
   const textBlock = presentation?.blocks.find((block) => block.type === "text");
 
   assert.ok(buttonBlock?.type === "buttons");
-  assert.deepEqual(buttonBlock.buttons.map((button) => button.label), ["Wait", "Generate First Page"]);
+  assert.deepEqual(buttonBlock.buttons.map((button) => button.label), ["Generate First Page"]);
   assert.ok(textBlock?.type === "text");
   assert.match(textBlock.text, /Generate First Page will trigger automatically/);
   const choices = buildSuggestedAgentChoices(
@@ -88,11 +102,10 @@ test("saved scheduled Generate First Page derives its label and renders Wait as 
     undefined,
     buttons
   );
-  assert.equal(parseButtonValue(choices[0]?.value ?? "")?.action, "wait");
-  assert.equal(parseButtonValue(choices[1]?.value ?? "")?.action, "continue");
+  assert.equal(parseButtonValue(choices[0]?.value ?? "")?.action, "continue");
 });
 
-test("event buttons retain the scheduled Wait enriched by project status", () => {
+test("event buttons show the planning action while retaining schedule metadata", () => {
   const eventButtons = [{
     key: "run_agents",
     kind: "agent",
@@ -122,7 +135,6 @@ test("event buttons retain the scheduled Wait enriched by project status", () =>
   );
 
   assert.deepEqual(choices.map((choice) => choice.label), [
-    "Wait",
     "Generate Architecture",
     "Review",
   ]);
@@ -138,7 +150,7 @@ test("ready-to-build suggestions are labeled Build Tasks instead of Generate Arc
 });
 
 for (const timedLabel of ["Generate Architecture", "Generate All Pages"]) {
-  test(`scheduled ${timedLabel} renders Wait, the action, and its countdown`, () => {
+  test(`scheduled ${timedLabel} renders the action and its countdown`, () => {
     const buttons = [
       {
         key: "run_agents",
@@ -177,20 +189,12 @@ for (const timedLabel of ["Generate Architecture", "Generate All Pages"]) {
     assert.ok(buttonBlock?.type === "buttons");
     assert.deepEqual(
       buttonBlock.buttons.map((button) => button.label),
-      ["Wait", timedLabel, "Review"]
+      [timedLabel, "Review"]
     );
     assert.ok(textBlock?.type === "text");
     assert.match(textBlock.text, new RegExp(`${timedLabel} will trigger automatically on 8080\\.ai in 30 seconds`));
-    assert.match(text, new RegExp(`1\\. Wait\\n2\\. ${timedLabel}\\n3\\. Review`));
-    assert.match(text, new RegExp(`choose Wait first, then choose ${timedLabel}`));
-
-    const parsed = parseButtonValue(buttonBlock.buttons[0].value ?? "");
-    assert.deepEqual(parsed, {
-      action: "wait",
-      projectId: "project-123",
-      entryId: `gate-${timedLabel.toLowerCase().replaceAll(" ", "-")}`,
-      label: timedLabel,
-    });
+    assert.match(text, new RegExp(`1\\. ${timedLabel}\n2\\. Review`));
+    assert.doesNotMatch(text, /Wait/);
   });
 }
 
@@ -266,7 +270,7 @@ test("exact-response hooks attach MessagePresentation to the delivered assistant
 
   const presentation = buildSuggestedAgentsPresentation("project-123", ["plan_all"], "", undefined, [scheduledStartButton]);
   assert.ok(presentation);
-  const toolResult = exactToolResult("Choose Start or Wait.", {}, presentation);
+  const toolResult = exactToolResult("Choose Start.", {}, presentation);
   const ctx = {
     sessionKey: "session-1",
     toolName: "ai8080_start_project",
@@ -279,15 +283,15 @@ test("exact-response hooks attach MessagePresentation to the delivered assistant
     message: { role: "assistant", content: [{ type: "text", text: "model text" }] },
     sessionKey: "session-1",
   }, ctx);
-  assert.equal(rewritten.message.content[0].text, "Choose Start or Wait.");
+  assert.equal(rewritten.message.content[0].text, "Choose Start.");
 
   const delivered = handlers.get("reply_payload_sending")?.({
-    payload: { text: "Choose Start or Wait." },
+    payload: { text: "Choose Start." },
     sessionKey: "session-1",
   }, ctx);
   assert.equal(delivered.payload.presentation.title, "8080.ai");
   const deliveredButtons = delivered.payload.presentation.blocks.find((block: { type: string }) => block.type === "buttons");
-  assert.deepEqual(deliveredButtons.buttons.map((button: { label: string }) => button.label), ["Start", "Wait"]);
+  assert.deepEqual(deliveredButtons.buttons.map((button: { label: string }) => button.label), ["Start"]);
 });
 
 test("terminal project responses release the chat turn without leaking into the next reply", () => {
@@ -299,7 +303,7 @@ test("terminal project responses release the chat turn without leaking into the 
 
   const presentation = buildSuggestedAgentsPresentation("project-123", ["plan_all"], "", undefined, [scheduledStartButton]);
   const toolResult = exactToolResult(
-    "Choose Start or Wait.",
+    "Choose Start.",
     { projectId: "project-123", phase: "started" },
     presentation,
     { terminate: true }

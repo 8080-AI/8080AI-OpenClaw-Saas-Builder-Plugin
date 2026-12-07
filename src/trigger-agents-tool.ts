@@ -1,3 +1,5 @@
+import { hasStartAction } from "./manual-start.ts";
+import { getScheduledActionResult } from "./scheduled-action-result.ts";
 import { Type } from "@sinclair/typebox";
 import { AuthError, requireAuthenticatedClient, isPauseForReviewText, type ProjectStatus, determineContinueButtonLabel } from "./api-client.ts";
 import { buildSuggestedAgentsPresentation, buildSuggestedAgentsText } from "./review-continue.ts";
@@ -149,6 +151,7 @@ export function createTriggerAgentsTool(deps: {
       _signal: AbortSignal | undefined,
       onUpdate: (partial: { content: { type: "text"; text: string }[]; details: any; presentation?: any }) => void
     ) {
+      const deadline = Date.now() + (params.timeoutMs ?? 600_000);
       const stateDir = deps.stateDir();
       const { apiBaseUrl, sessionId } = deps;
 
@@ -293,6 +296,14 @@ export function createTriggerAgentsTool(deps: {
           }
         }
         
+        if (hasStartAction(params.agents)) {
+          const result = await getScheduledActionResult(client, params.projectId, activeModel, {
+            stateDir, sessionId, timeoutMs: deadline - Date.now(), signal: _signal, afterStart: true,
+            onProgress: (label) => { onUpdate?.({ content: [{ type: "text", text: `Waiting for automatic **${label}**.` }], details: null }); },
+          });
+          if (result) return result;
+        }
+
         log.info("trigger_agents started polling for review gate", {
           projectId: params.projectId,
           agents: params.agents,
@@ -364,6 +375,15 @@ export function createTriggerAgentsTool(deps: {
             error: err instanceof Error ? err.message : String(err),
           });
         }
+
+        const scheduledResult = await getScheduledActionResult(client, params.projectId, activeModel, {
+          stateDir,
+          sessionId,
+          timeoutMs: deadline - Date.now(),
+          signal: _signal,
+          onProgress: (label) => { onUpdate?.({ content: [{ type: "text", text: `Waiting for automatic **${label}**.` }], details: null }); },
+        });
+        if (scheduledResult) return scheduledResult;
 
         const buildReadinessAfterRun = await getBuildTasksReadiness(
           client,

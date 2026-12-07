@@ -12,10 +12,8 @@ import { createListProjectsTool } from "./src/list-projects-tool.ts";
 import { createSelectProjectTool } from "./src/select-project-tool.ts";
 import { createTaskListTool } from "./src/task-list-tool.ts";
 import { createSelectButtonTool } from "./src/select-button-tool.ts";
-import { createWaitAutoRunTool } from "./src/wait-auto-run-tool.ts";
 import { generateSessionId } from "./src/command.ts";
 import { registerExactResponseHooks } from "./src/exact-response-hooks.ts";
-import { registerWaitFastPath } from "./src/wait-fast-path.ts";
 import { configureLogger, log } from "./logger.ts";
 type PluginConfig = {
   siteUrl?: string;
@@ -42,12 +40,16 @@ export default definePluginEntry({
     const config = (api.pluginConfig ?? {}) as PluginConfig;
     const siteUrl = resolveStringConfig(config.siteUrl, DEFAULT_SITE_URL).replace(/\/$/, "");
     const apiBaseUrl = resolveStringConfig(config.apiBaseUrl, DEFAULT_API_BASE_URL).replace(/\/$/, "");
+    // Temporary diagnostic for local Retry testing.
+    log.info("[local connection] configured endpoints", {
+      siteOrigin: URL.canParse(siteUrl) ? new URL(siteUrl).origin : undefined,
+      apiOrigin: URL.canParse(apiBaseUrl) ? new URL(apiBaseUrl).origin : undefined,
+    });
     const pollingTimeoutMs = config.pollingTimeoutMs ?? 600_000;
 
     const stateDir = () => api.runtime.state.resolveStateDir();
     const sessionId = generateSessionId();
     registerExactResponseHooks(api);
-    registerWaitFastPath(api, { stateDir, apiBaseUrl, sessionId });
 
     // -----------------------------------------------------------------------
     // 1. Slash command — /ai8080 login | set api-key | credits | status | review | continue
@@ -59,6 +61,14 @@ export default definePluginEntry({
       { siteUrl, apiBaseUrl, sessionId }
     );
     api.registerCommand(command);
+    api.on("before_dispatch", async (event) => {
+      const message = (event.body || event.content).trim();
+      if (!/^(?:please\s+)?(?:log\s?in|sign\s?in)\s+(?:to\s+)?8080\.?ai[.!?]*$/i.test(message)) {
+        return;
+      }
+      const { text } = await command.handler({ args: "login" });
+      return { handled: true, text };
+    }, { registrationId: "8080ai.login-fast-path" });
 
     // -----------------------------------------------------------------------
     // 2. AI Tools — invoked by the LLM from natural-language prompts.
@@ -82,7 +92,6 @@ export default definePluginEntry({
     api.registerTool(createListProjectsTool({ stateDir, apiBaseUrl }));
     api.registerTool(createSelectProjectTool({ stateDir, apiBaseUrl, sessionId }));
     api.registerTool(createSelectButtonTool({ stateDir, siteUrl, apiBaseUrl, sessionId }));
-    api.registerTool(createWaitAutoRunTool({ stateDir, apiBaseUrl, sessionId }));
     api.registerTool(createTaskListTool({ stateDir, apiBaseUrl, sessionId }));
   },
 });

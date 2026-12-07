@@ -1,11 +1,11 @@
+import { PLANNING_RETRY, runPlanningRetry } from "./planning-retry.ts";
 import { Type } from "@sinclair/typebox";
 import { createContinueProjectTool } from "./continue-project-tool.ts";
 import { createReviewProjectTool } from "./review-project-tool.ts";
 import { createTriggerAgentsTool } from "./trigger-agents-tool.ts";
-import { createWaitAutoRunTool } from "./wait-auto-run-tool.ts";
 import { readLatestSuggestions } from "./suggestions-state.ts";
 import { requireAuthenticatedClient, determineContinueButtonLabel } from "./api-client.ts";
-import { buildSuggestedAgentChoices, getLabelForAgent, parseButtonValue } from "./review-continue.ts";
+import { buildSuggestedAgentChoices, getLabelForAgent } from "./review-continue.ts";
 import { extractPendingSuggestion } from "./suggested-agents.ts";
 import { log } from "../logger.ts";
 
@@ -24,7 +24,7 @@ export function createSelectButtonTool(deps: {
     description:
       "Select one of the currently displayed 8080.ai Suggested Next Steps by number or name. " +
       "Use this when the user says 'select 1', 'select-1', 'choose option 1', 'option 2', " +
-      "'wait', 'continue', 'review', 'start', 'build tasks', or similar after 8080.ai shows numbered suggestions. " +
+      "'wait', 'continue', 'review', 'start', 'build tasks', 'retry', 'retry planning', 'retry first page', 'retry failed pages', or similar after 8080.ai shows numbered suggestions. " +
       "Resolve the choice against the saved suggestions and run the matching action. " +
       "For long-running 8080.ai actions, always pass timeoutMs=600000 so OpenClaw allows the tool call to wait for agent completion.",
     parameters: Type.Object({
@@ -86,7 +86,6 @@ export function createSelectButtonTool(deps: {
       const normalizedChoice = normalizeChoiceText(choice);
       const num = parseInt(choice, 10);
       let selectedAgent: string | undefined;
-      let selectedValue: string | undefined;
       const displayedChoices = activeProjectId
         ? buildSuggestedAgentChoices(activeProjectId, agents, undefined, buttons)
         : [];
@@ -110,74 +109,70 @@ export function createSelectButtonTool(deps: {
         }
         const selected = displayedChoices[num - 1];
         selectedAgent = selected?.agent;
-        selectedValue = selected?.value;
       } else {
         const displayedChoice = displayedChoices.find((candidate) =>
           normalizeChoiceText(candidate.label) === normalizedChoice
         );
         selectedAgent = displayedChoice?.agent;
-        selectedValue = displayedChoice?.value;
-        const parsedDisplayedChoice = selectedValue ? parseButtonValue(selectedValue) : null;
+        // 1. Try matching agent ID directly
+        selectedAgent ??= agents.find((agent) => {
+          const normalizedAgent = normalizeChoiceText(agent);
+          return normalizedAgent === normalizedChoice;
+        });
 
-        // Wait choices intentionally have no agent. Do not run the fallback
-        // label/readiness lookups for them; cancellation must be the first API
-        // request made after resolving the choice.
-        if (parsedDisplayedChoice?.action !== "wait") {
-          // 1. Try matching agent ID directly
-          selectedAgent ??= agents.find((agent) => {
-            const normalizedAgent = normalizeChoiceText(agent);
-            return normalizedAgent === normalizedChoice;
+        // 2. Try matching start building/start build
+        if (!selectedAgent && (normalizedChoice === "start_building" || normalizedChoice === "start_build")) {
+          selectedAgent = agents.find((agent) => agent === "start_building" || agent === "start_build");
+        }
+
+        // 3. Try matching resolved button labels
+        if (!selectedAgent && activeProjectId) {
+          const client = await requireAuthenticatedClient(stateDir, deps.apiBaseUrl).catch(() => null);
+          let continueButtonLabel: string | boolean = false;
+          if (client) {
+            continueButtonLabel = await determineContinueButtonLabel(client, activeProjectId).catch(() => false);
+          }
+          selectedAgent = agents.find((agent) => {
+            const label = getLabelForAgent(agent, continueButtonLabel, buttons);
+            const normalizedLabel = normalizeChoiceText(label);
+            return normalizedLabel === normalizedChoice;
           });
+        }
 
-          // 2. Try matching start building/start build
-          if (!selectedAgent && (normalizedChoice === "start_building" || normalizedChoice === "start_build")) {
-            selectedAgent = agents.find((agent) => agent === "start_building" || agent === "start_build");
-          }
-
-          // 3. Try matching resolved button labels
-          if (!selectedAgent && activeProjectId) {
-            const client = await requireAuthenticatedClient(stateDir, deps.apiBaseUrl).catch(() => null);
-            let continueButtonLabel: string | boolean = false;
-            if (client) {
-              continueButtonLabel = await determineContinueButtonLabel(client, activeProjectId).catch(() => false);
-            }
-            selectedAgent = agents.find((agent) => {
-              const label = getLabelForAgent(agent, continueButtonLabel, buttons);
-              const normalizedLabel = normalizeChoiceText(label);
-              return normalizedLabel === normalizedChoice;
-            });
-          }
-
-          // 4. Ultimate fallbacks for direct choice text:
-          if (!selectedAgent) {
-            if (
-              normalizedChoice === "continue" ||
-              normalizedChoice === "generate_first_page" ||
-              normalizedChoice === "generate_all_pages" ||
-              normalizedChoice === "generate_architecture" ||
-              normalizedChoice === "start_building" ||
-              normalizedChoice === "start_build"
-            ) {
-              selectedAgent = "continue";
-            } else if (normalizedChoice === "review" || normalizedChoice === "review_requirements") {
-              selectedAgent = "review";
-            }
+        // 4. Ultimate fallbacks for direct choice text:
+        if (!selectedAgent) {
+          if (
+            normalizedChoice === "continue" ||
+            normalizedChoice === "generate_first_page" ||
+            normalizedChoice === "generate_all_pages" ||
+            normalizedChoice === "generate_architecture" ||
+            normalizedChoice === "start_building" ||
+            normalizedChoice === "start_build"
+          ) {
+            selectedAgent = "continue";
+          } else if (normalizedChoice === "review" || normalizedChoice === "review_requirements") {
+            selectedAgent = "review";
           }
         }
       }
 
-      const parsedSelection = selectedValue ? parseButtonValue(selectedValue) : null;
-      if (parsedSelection?.action === "wait" && parsedSelection.entryId) {
-        const waitTool = createWaitAutoRunTool({
-          stateDir: deps.stateDir,
-          apiBaseUrl: deps.apiBaseUrl,
-          sessionId: deps.sessionId,
-        });
-        return waitTool.execute(_id, {
-          projectId: parsedSelection.projectId,
-          entryId: parsedSelection.entryId,
-          label: parsedSelection.label,
-        });
+      const requestedLabel = normalizedChoice === "retry_first_page" ? "Retry First Page"
+        : normalizedChoice === "retry_failed_pages" ? "Retry Failed Pages" : undefined;
+      if (activeProjectId && (selectedAgent === PLANNING_RETRY || requestedLabel ||
+        normalizedChoice === "retry" || normalizedChoice === "retry_planning")) {
+        try {
+          const client = await requireAuthenticatedClient(stateDir, deps.apiBaseUrl);
+          const text = await runPlanningRetry(client, activeProjectId, {
+            signal,
+            requestedLabel,
+            timeoutMs: Math.max(0, (params.timeoutMs ?? 600_000) - 15_000),
+            onStarted: () => onUpdate?.({ content: [{ type: "text", text: "Planning Retry started." }] }),
+          });
+          return { content: [{ type: "text", text }] };
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return { content: [{ type: "text", text: `Planning Retry failed: ${error instanceof Error ? error.message : String(error)}` }] };
+        }
       }
 
       if (!selectedAgent || !activeProjectId) {
